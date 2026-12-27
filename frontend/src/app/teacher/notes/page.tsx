@@ -2,9 +2,10 @@
 
 import { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Upload, FileText, Trash2 } from "lucide-react";
+import { Upload, FileText, Trash2, RefreshCw } from "lucide-react";
 import { api, errorMessage, BACKEND_URL, getToken } from "@/lib/api";
 import {
+  Badge,
   Button,
   Card,
   EmptyState,
@@ -24,6 +25,16 @@ interface Note {
   title: string;
   fileUrl: string;
   createdAt: string;
+  indexStatus?: string;
+  chunkCount?: number;
+  pageCount?: number;
+}
+
+interface IndexingSummary {
+  status: "indexed" | "no_text" | "error";
+  chunkCount: number;
+  pageCount: number;
+  message: string;
 }
 
 export default function TeacherNotesPage() {
@@ -39,6 +50,7 @@ export default function TeacherNotesPage() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [reindexingId, setReindexingId] = useState<string | null>(null);
   const [toast, setToast] = useState("");
   const [toastKind, setToastKind] = useState<"success" | "error" | "info">("success");
   const fileRef = useRef<HTMLInputElement>(null);
@@ -100,13 +112,19 @@ export default function TeacherNotesPage() {
       form.append("title", title.trim());
       if (description.trim()) form.append("description", description.trim());
       if (classId) form.append("classId", classId);
-      const res = await api.post<{ note: Note }>("/notes", form, {
+      const res = await api.post<{ note: Note; indexing?: IndexingSummary }>("/notes", form, {
         headers: { "Content-Type": "multipart/form-data" },
       });
-      notify(
-        "success",
-        `Uploaded "${res.data.note.title}" — chunked and retrievable by the AI tutor.`
-      );
+      const idx = res.data.indexing;
+      if (idx?.status === "indexed") {
+        notify("success", `Uploaded "${res.data.note.title}" — ${idx.message}`);
+      } else if (idx?.status === "no_text") {
+        notify("info", `Uploaded "${res.data.note.title}" — ${idx.message}`);
+      } else if (idx?.status === "error") {
+        notify("error", idx.message);
+      } else {
+        notify("success", `Uploaded "${res.data.note.title}" for students.`);
+      }
       setTitle("");
       setDescription("");
       if (fileRef.current) fileRef.current.value = "";
@@ -115,6 +133,23 @@ export default function TeacherNotesPage() {
       notify("error", errorMessage(err));
     } finally {
       setUploading(false);
+    }
+  }
+
+  async function reindex(id: string) {
+    setReindexingId(id);
+    try {
+      const res = await api.post<{ indexing: IndexingSummary }>(`/notes/${id}/reindex`);
+      const idx = res.data.indexing;
+      notify(
+        idx.status === "indexed" ? "success" : idx.status === "no_text" ? "info" : "error",
+        idx.message
+      );
+      await load();
+    } catch (err) {
+      notify("error", errorMessage(err));
+    } finally {
+      setReindexingId(null);
     }
   }
 
@@ -222,14 +257,17 @@ export default function TeacherNotesPage() {
           <div className="flex items-end sm:col-span-2">
             <Button onClick={upload} disabled={uploading} className="w-full">
               <Upload className="h-4 w-4" />
-              {uploading ? "Uploading & securing…" : "Upload note"}
+              {uploading ? "Uploading, chunking & embedding…" : "Upload note"}
             </Button>
           </div>
         </div>
       </Card>
 
       <h2 className="font-display mb-3 text-[17px] font-semibold text-[var(--text-primary)]">
-        Your notes ({notes.length})
+        Your notes ({notes.length}) ·{" "}
+        <span className="text-[13px] font-normal text-[var(--text-muted)]">
+          {notes.filter((n) => n.indexStatus === "indexed").length} indexed in RAG
+        </span>
       </h2>
       {loading ? (
         <LoadingRows rows={3} />
@@ -250,16 +288,34 @@ export default function TeacherNotesPage() {
                 <p className="text-[11px] text-[var(--text-muted)]">
                   {n.subjectCode}
                   {n.moduleNumber ? ` · Module ${n.moduleNumber}` : ""} ·{" "}
+                  {n.pageCount ? `${n.pageCount}p · ` : ""}
                   {new Date(n.createdAt).toLocaleDateString()}
                 </p>
               </div>
+              {n.indexStatus === "indexed" ? (
+                <Badge tone="success">{n.chunkCount ?? 0} chunks</Badge>
+              ) : n.indexStatus === "no_text" ? (
+                <Badge tone="warning">Scanned / no text</Badge>
+              ) : n.indexStatus === "error" ? (
+                <Badge tone="error">Index error</Badge>
+              ) : (
+                <Badge tone="navy">Pending</Badge>
+              )}
+              <button
+                onClick={() => reindex(n.id)}
+                disabled={reindexingId === n.id}
+                className="text-[var(--text-muted)] hover:text-[var(--accent-primary)] disabled:opacity-40"
+                title="Re-chunk & re-embed for AI Tutor"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${reindexingId === n.id ? "animate-spin" : ""}`} />
+              </button>
               <a
                 href={`${BACKEND_URL}/api/notes/${n.id}/stream?token=${getToken()}`}
                 target="_blank"
                 rel="noreferrer"
                 className="text-[12px] font-semibold text-[var(--accent-primary)] hover:underline"
               >
-                Open
+                Open PDF
               </a>
               <button
                 onClick={() => remove(n.id)}

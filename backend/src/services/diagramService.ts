@@ -28,11 +28,12 @@ export interface VerifiedSourceDiagram {
 
 export interface GeneratedDiagramSpecification {
   title: string;
-  diagramType: "flowchart" | "sequence" | "class" | "state";
+  diagramType: "flowchart" | "sequence" | "class" | "state" | "er";
   components: string[];
   connections: string[];
   mermaidCode: string;
   drawingGuide: string;
+  isGenericFallback?: boolean;
 }
 
 let cachedDiagramMap: Record<string, any[]> | null = null;
@@ -255,7 +256,7 @@ export function generateStructuredDiagramSpecification(
           "CONTROLS --- PROJECT",
           "EMPLOYEE === DEPENDENTS_OF === DEPENDENT"
         ],
-        mermaidCode: `flowchart TD\n  EMP["[Entity] EMPLOYEE (SSN, Name, Salary)"] --- WF{"<Relationship> WORKS_FOR (M:1)"}\n  WF --- DEPT["[Entity] DEPARTMENT (Dnumber, Dname)"]\n  DEPT --- CTRL{"<Relationship> CONTROLS (1:N)"}\n  CTRL --- PROJ["[Entity] PROJECT (Pnumber, Pname)"]\n  EMP === DEP_OF{{"<<Identifying Rel>> DEPENDENTS_OF"}} === DEP[["[[Weak Entity]] DEPENDENT (Name, Relationship)"]]`,
+        mermaidCode: `flowchart TD\n  EMP["Entity: EMPLOYEE (SSN, Name, Salary)"]:::entityNode --- WF{"WORKS_FOR (M:1)"}:::relNode\n  WF --- DEPT["Entity: DEPARTMENT (Dnumber, Dname)"]:::entityNode\n  DEPT --- CTRL{"CONTROLS (1:N)"}:::relNode\n  CTRL --- PROJ["Entity: PROJECT (Pnumber, Pname)"]:::entityNode\n  EMP === DEP_OF{{"Identifying Rel: DEPENDENTS_OF"}}:::relNode === DEP[["Weak Entity: DEPENDENT (Name, Relationship)"]]:::weakNode\n  classDef entityNode stroke:#1e40af,stroke-width:2px;\n  classDef weakNode stroke:#7c3aed,stroke-width:3px;\n  classDef relNode stroke:#d97706,stroke-width:2px;`,
         drawingGuide: "Draw EMPLOYEE and DEPARTMENT entities in rectangles connected by WORKS_FOR diamond. Draw 1:N cardinality and link DEPENDENT weak entity with double lines."
       };
     }
@@ -280,7 +281,7 @@ export function generateStructuredDiagramSpecification(
         "Entity --- Derived Attribute",
         "Entity --- Relationship"
       ],
-      mermaidCode: `flowchart TD\n  E["[Entity Set: STUDENT]"] --- K(["Key: (USN)"]):::keyAttr\n  E --- S(["Simple: Gender"]):::stdAttr\n  E --- C(["Composite: Name"]):::compAttr\n  C --- F(["First_Name"])\n  C --- L(["Last_Name"])\n  E --- M((["Multivalued: {Phone_No}"]))\n  E --- D[/"Derived: Age (from DOB)"/]\n  E --- R{"Relationship: ENROLLED_IN"} --- C2["[Entity: COURSE]"]\n  classDef keyAttr stroke-width:3px;\n  classDef compAttr stroke-dasharray: 5 5;`,
+      mermaidCode: `flowchart TD\n  E["Entity Set: STUDENT"]:::entityNode --- K(["Key: USN"]):::keyAttr\n  E --- S(["Simple: Gender"]):::stdAttr\n  E --- C(["Composite: Name"]):::compAttr\n  C --- F(["First_Name"]):::stdAttr\n  C --- L(["Last_Name"]):::stdAttr\n  E --- M((("Multivalued: Phone_No"))):::multiAttr\n  E --- D[/"Derived: Age (from DOB)"/]:::derivedAttr\n  E --- R{"Relationship: ENROLLED_IN"}:::relNode --- C2["Entity: COURSE"]:::entityNode\n  classDef entityNode stroke:#1e40af,stroke-width:2px;\n  classDef relNode stroke:#d97706,stroke-width:2px;\n  classDef keyAttr stroke:#0f766e,stroke-width:3px;\n  classDef stdAttr stroke:#475569,stroke-width:1.5px;\n  classDef compAttr stroke:#0284c7,stroke-width:2px;\n  classDef multiAttr stroke:#7c3aed,stroke-width:3px;\n  classDef derivedAttr stroke:#dc2626,stroke-width:2px,stroke-dasharray:5 5;`,
       drawingGuide: "Draw the central Entity in a rectangle. Connect Key Attribute (underlined text in oval), Composite Attribute (branching ovals), Multivalued Attribute (double oval), and Derived Attribute (dashed oval)."
     };
   }
@@ -390,7 +391,8 @@ export function generateStructuredDiagramSpecification(
     components: nodes,
     connections: connLines,
     mermaidCode: `flowchart TD\n${mermaidLines.join("\n")}\n  ${connLines.join("\n  ")}`,
-    drawingGuide: `Draw ${nodes.length} rectangular boxes connected sequentially by directional arrows from step 1 to step ${nodes.length}.`
+    drawingGuide: `Draw ${nodes.length} rectangular boxes connected sequentially by directional arrows from step 1 to step ${nodes.length}.`,
+    isGenericFallback: true,
   };
 }
 
@@ -405,8 +407,11 @@ export function validateDiagramSpecification(
   if (!spec.components || spec.components.length < 2) {
     return { isValid: false, reason: "Diagram specification contains fewer than 2 valid components." };
   }
-  if (!spec.mermaidCode.includes("-->")) {
-    return { isValid: false, reason: "Diagram lacks directional connections between nodes." };
+  const hasConnector =
+    /-->|---|===|-\.->|<-->|-\|->|\|\|--|\}o--|--o\{|\|\|o\{/.test(spec.mermaidCode) ||
+    /^\s*(erDiagram|sequenceDiagram|classDiagram|stateDiagram|mindmap)/m.test(spec.mermaidCode);
+  if (!hasConnector) {
+    return { isValid: false, reason: "Diagram lacks valid Mermaid connections between nodes." };
   }
   if (/\b(compiler|phases of a compiler)\b/i.test(topic)) {
     const hasCompilerComponent = spec.components.some(c =>

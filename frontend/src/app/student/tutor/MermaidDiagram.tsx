@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Copy, Check, Sparkles, PenTool, Layers } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Copy, Check, Sparkles, PenTool, Layers, Code2 } from "lucide-react";
 
 interface MermaidDiagramProps {
   code: string;
@@ -9,88 +9,188 @@ interface MermaidDiagramProps {
   sketchGuide?: string;
 }
 
-// The local LLM emits invalid mermaid like `Application Layer --> Presentation Layer`
-// (spaces in bare node ids). Rewrite bare multi-word labels to
-// `Application_Layer["Application Layer"]` so the diagram parses; consistent id
-// derivation keeps repeated references to the same label as one node.
-export function sanitizeMermaid(code: string): string {
-  const wrap = (s: string): string => {
-    const t = s.trim().replace(/;+$/, "");
-    if (!t || /^[\w-]+$/.test(t)) return t; // already a bare id
-    if (t.includes("[") || t.includes('"')) return t; // already bracketed/quoted
-    const id = "N" + t.replace(/[^A-Za-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
-    return `${id}["${t.replace(/"/g, "'")}"]`;
-  };
-  return code
-    .split("\n")
-    .map((line) => (line.includes("-->") ? line.split("-->").map(wrap).join(" --> ") : line))
-    .join("\n");
+const VALID_HEADER_RE =
+  /^\s*(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram|stateDiagram-v2|erDiagram|mindmap|pie|gantt|gitGraph)\b/i;
+
+const EDGE_OPS_RE = /(\s+(?:-->|---|===|-\.->|<-->|==>)\s+)/;
+
+function wrapBareEdgeSide(side: string): string {
+  const trimmed = side.trim().replace(/;+$/, "");
+  if (!trimmed || /^[\w-]+$/.test(trimmed)) return trimmed;
+  if (
+    trimmed.includes("[") ||
+    trimmed.includes("(") ||
+    trimmed.includes("{") ||
+    trimmed.includes('"') ||
+    trimmed.includes("|") ||
+    trimmed.includes(":::")
+  ) {
+    return trimmed;
+  }
+  const id =
+    "N" +
+    trimmed
+      .replace(/[^A-Za-z0-9_]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+  return `${id}["${trimmed.replace(/"/g, "'")}"]`;
 }
 
-export default function MermaidDiagram({ code, title, sketchGuide }: MermaidDiagramProps) {
+/**
+ * Repairs common LLM and template Mermaid syntax mistakes so diagrams compile
+ * cleanly in Mermaid v12 instead of falling back to raw code text.
+ */
+export function sanitizeMermaid(code: string): string {
+  let cleaned = (code || "")
+    .replace(/\\n/g, "\n")
+    .replace(/^```(?:mermaid)?\s*/gim, "")
+    .replace(/^\s*```\s*$/gm, "")
+    .trim();
+
+  if (!cleaned) return "";
+
+  if (!VALID_HEADER_RE.test(cleaned)) {
+    cleaned = `flowchart TD\n${cleaned}`;
+  }
+
+  // Fix invalid combined shapes like M((["Label"])) -> M((("Label")))
+  cleaned = cleaned
+    .replace(/\(\(\["([^"]*)"\]\)\)/g, '((("$1")))')
+    .replace(/\(\(\[([^\]]+)\]\)\)/g, '((("$1")))')
+    // Fix nested double-bracket/brace shapes with << >> or [[ ]]
+    .replace(/\[\["\[\[([^\]]+)\]\]\s*([^"]*)"\]\]/g, '[["$1 $2"]]')
+    .replace(/\{\{"<<([^>]+)>>\s*([^"]*)"\}\}/g, '{{"$1 $2"}}')
+    // Quote unquoted label content inside stadium/diamond/rect only when it has special braces
+    .replace(/\{\s*"<([^>]+)>\s*([^"]*)"\s*\}/g, '{"$1 $2"}');
+
+  // Collect defined classDef names and strip undefined :::class references
+  const definedClasses = new Set<string>();
+  for (const line of cleaned.split("\n")) {
+    const match = line.trim().match(/^classDef\s+([A-Za-z0-9_-]+)/);
+    if (match) definedClasses.add(match[1]);
+  }
+  cleaned = cleaned.replace(/:::([A-Za-z0-9_-]+)/g, (full, clsName) =>
+    definedClasses.has(clsName) ? full : ""
+  );
+
+  // Only wrap bare multi-word labels in flowchart/graph mode
+  if (/^\s*(flowchart|graph)\b/i.test(cleaned)) {
+    cleaned = cleaned
+      .split("\n")
+      .map((line) => {
+        const trimmed = line.trim();
+        if (
+          !trimmed ||
+          trimmed.startsWith("classDef ") ||
+          trimmed.startsWith("class ") ||
+          trimmed.startsWith("style ") ||
+          trimmed.startsWith("subgraph ") ||
+          trimmed === "end"
+        ) {
+          return line;
+        }
+        if (EDGE_OPS_RE.test(line)) {
+          return line
+            .split(EDGE_OPS_RE)
+            .map((part, idx) => (idx % 2 === 1 ? part : wrapBareEdgeSide(part)))
+            .join("");
+        }
+        return line;
+      })
+      .join("\n");
+  }
+
+  return cleaned.trim();
+}
+
+/**
+ * Fallback normalizer: strips styling directives and simplifies exotic node
+ * delimiters so stubborn AI-generated Mermaid code still renders as SVG.
+ */
+function simplifyMermaid(code: string): string {
+  const lines = sanitizeMermaid(code)
+    .split("\n")
+    .filter((line) => !/^\s*(classDef|class|style|linkStyle)\s+/i.test(line))
+    .map((line) =>
+      line
+        .replace(/:::[A-Za-z0-9_-]+/g, "")
+        .replace(/\(\(\("([^"]*)"\)\)\)/g, '["$1"]')
+        .replace(/\(\["([^"]*)"\]\)/g, '["$1"]')
+        .replace(/\[\["([^"]*)"\]\]/g, '["$1"]')
+        .replace(/\{\{"([^"]*)"\}\}/g, '{"$1"}')
+        .replace(/\[\/"([^"]*)"\/\]/g, '["$1"]')
+        .replace(/===/g, "---")
+    );
+  return lines.join("\n").trim();
+}
+
+export default function MermaidDiagram({
+  code,
+  title,
+  sketchGuide,
+}: MermaidDiagramProps) {
   const [svgContent, setSvgContent] = useState<string>("");
   const [copied, setCopied] = useState(false);
-  const [activeTab, setActiveTab] = useState<"visual" | "sketch">("visual");
+  const [activeTab, setActiveTab] = useState<"visual" | "sketch" | "code">("visual");
   const [renderError, setRenderError] = useState(false);
+
+  const sanitized = sanitizeMermaid(code);
 
   useEffect(() => {
     let isMounted = true;
 
     async function renderChart() {
-      if (!code || !code.trim()) return;
-      let id = "";
-      try {
-        const mermaid = (await import("mermaid")).default;
-        mermaid.initialize({
-          startOnLoad: false,
-          theme: "base",
-          themeVariables: {
-            primaryColor: "#e8720c",
-            primaryTextColor: "#ffffff",
-            primaryBorderColor: "#d66a0a",
-            lineColor: "#e8720c",
-            secondaryColor: "#3b82f6",
-            tertiaryColor: "#10b981",
-            fontFamily: "inherit",
-            fontSize: "12px",
-          },
-          securityLevel: "loose",
-        });
+      if (!sanitized) return;
+      const mermaid = (await import("mermaid")).default;
+      mermaid.initialize({
+        startOnLoad: false,
+        theme: "base",
+        themeVariables: {
+          primaryColor: "#e8720c",
+          primaryTextColor: "#ffffff",
+          primaryBorderColor: "#d66a0a",
+          lineColor: "#e8720c",
+          secondaryColor: "#3b82f6",
+          tertiaryColor: "#10b981",
+          fontFamily: "inherit",
+          fontSize: "12px",
+        },
+        securityLevel: "loose",
+      });
 
-        // Clean code of markdown fences if any
-        let cleanCode = code
-          .replace(/^```(?:mermaid)?/gm, "")
-          .replace(/```$/gm, "")
-          .trim();
-
-        if (!cleanCode.startsWith("graph") && !cleanCode.startsWith("flowchart") && !cleanCode.startsWith("sequenceDiagram") && !cleanCode.startsWith("classDiagram") && !cleanCode.startsWith("stateDiagram")) {
-          cleanCode = `flowchart TD\n${cleanCode}`;
+      const tryRender = async (source: string): Promise<string | null> => {
+        const id = `mermaid-${Math.random().toString(36).substring(2, 9)}`;
+        try {
+          const { svg } = await mermaid.render(id, source);
+          return svg;
+        } catch {
+          document.getElementById(`d${id}`)?.remove();
+          return null;
         }
-        cleanCode = sanitizeMermaid(cleanCode);
+      };
 
-        id = `mermaid-${Math.random().toString(36).substring(2, 9)}`;
-        const { svg } = await mermaid.render(id, cleanCode);
-        if (isMounted) {
+      let svg = await tryRender(sanitized);
+      if (!svg) {
+        svg = await tryRender(simplifyMermaid(code));
+      }
+
+      if (isMounted) {
+        if (svg) {
           setSvgContent(svg);
           setRenderError(false);
-        }
-      } catch (err) {
-        // mermaid leaves its temp error-SVG element (`#d<id>`) in the DOM on
-        // parse failure — that is the pink "Syntax error in text" bomb. Remove it.
-        if (id) document.getElementById(`d${id}`)?.remove();
-        console.warn("Mermaid render error:", err);
-        if (isMounted) {
+        } else {
           setRenderError(true);
         }
       }
     }
 
     renderChart();
-    return () => { isMounted = false; };
-  }, [code]);
+    return () => {
+      isMounted = false;
+    };
+  }, [code, sanitized]);
 
   const copyCode = () => {
-    navigator.clipboard.writeText(sanitizeMermaid(code));
+    navigator.clipboard.writeText(sanitized || code);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -106,28 +206,28 @@ export default function MermaidDiagram({ code, title, sketchGuide }: MermaidDiag
           </div>
           <div>
             <p className="text-[13px] font-black uppercase tracking-wider text-amber-950 dark:text-amber-100">
-              ✏️ {title || "AI-Synthesized Exam Architecture & Flow Diagram"}
+              {title || "AI-Synthesized Exam Architecture & Flow Diagram"}
             </p>
             <p className="text-[11px] text-[var(--text-secondary)]">
-              High-Precision Topic Diagram Tailored for VTU 10-Mark Answer Writing
+              Compiled SVG Diagram Tailored for VTU Answer Writing
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2">
-          {sketchGuide && (
-            <div className="flex items-center gap-1 rounded-lg bg-[var(--bg-tertiary)] p-0.5 border border-[var(--border-default)] text-[11px]">
-              <button
-                type="button"
-                onClick={() => setActiveTab("visual")}
-                className={`px-2.5 py-1 rounded-md font-bold transition flex items-center gap-1 ${
-                  activeTab === "visual"
-                    ? "bg-[var(--accent-primary)] text-white shadow-xs"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <Layers className="h-3 w-3" /> Visual Flow
-              </button>
+          <div className="flex items-center gap-1 rounded-lg bg-[var(--bg-tertiary)] p-0.5 border border-[var(--border-default)] text-[11px]">
+            <button
+              type="button"
+              onClick={() => setActiveTab("visual")}
+              className={`px-2.5 py-1 rounded-md font-bold transition flex items-center gap-1 ${
+                activeTab === "visual"
+                  ? "bg-[var(--accent-primary)] text-white shadow-xs"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <Layers className="h-3 w-3" /> Visual
+            </button>
+            {sketchGuide && (
               <button
                 type="button"
                 onClick={() => setActiveTab("sketch")}
@@ -137,18 +237,33 @@ export default function MermaidDiagram({ code, title, sketchGuide }: MermaidDiag
                     : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                <PenTool className="h-3 w-3" /> Exam Drawing Guide
+                <PenTool className="h-3 w-3" /> Drawing Guide
               </button>
-            </div>
-          )}
+            )}
+            <button
+              type="button"
+              onClick={() => setActiveTab("code")}
+              className={`px-2.5 py-1 rounded-md font-bold transition flex items-center gap-1 ${
+                activeTab === "code"
+                  ? "bg-[var(--accent-primary)] text-white shadow-xs"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <Code2 className="h-3 w-3" /> Code
+            </button>
+          </div>
 
           <button
             type="button"
             onClick={copyCode}
             className="flex items-center gap-1 rounded-lg bg-[var(--bg-primary)] border border-[var(--border-default)] px-2.5 py-1 text-[11px] font-bold text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition"
-            title="Copy Diagram Structure"
+            title="Copy Mermaid Diagram Code"
           >
-            {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+            {copied ? (
+              <Check className="h-3.5 w-3.5 text-emerald-500" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
             <span>{copied ? "Copied" : "Copy"}</span>
           </button>
         </div>
@@ -163,7 +278,7 @@ export default function MermaidDiagram({ code, title, sketchGuide }: MermaidDiag
             />
           ) : (
             <pre className="text-xs font-mono text-[var(--text-primary)] p-3 bg-[var(--bg-secondary)] rounded-lg w-full overflow-x-auto whitespace-pre-wrap leading-relaxed border border-[var(--border-default)]">
-              {code}
+              {sanitized || code}
             </pre>
           )}
         </div>
@@ -178,6 +293,12 @@ export default function MermaidDiagram({ code, title, sketchGuide }: MermaidDiag
             {sketchGuide}
           </div>
         </div>
+      )}
+
+      {activeTab === "code" && (
+        <pre className="text-xs font-mono text-[var(--text-primary)] p-3 bg-[var(--bg-secondary)] rounded-lg w-full overflow-x-auto whitespace-pre-wrap leading-relaxed border border-[var(--border-default)]">
+          {sanitized || code}
+        </pre>
       )}
     </div>
   );

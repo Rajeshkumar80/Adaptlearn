@@ -12,6 +12,7 @@ import {
   sanitizeStoredFileName,
   canUserAccessNote,
 } from "../services/notesStorage";
+import { indexNotePdf } from "../services/noteIndexer";
 
 const router = Router();
 
@@ -81,7 +82,19 @@ router.post(
         },
       });
 
-      res.status(201).json({ note });
+      // 4. Automatically extract text, chunk, embed (384-dim), and store in pgvector
+      const indexing = await indexNotePdf(note.id);
+
+      res.status(201).json({
+        note: {
+          ...note,
+          documentId: indexing.documentId,
+          indexStatus: indexing.status,
+          chunkCount: indexing.chunkCount,
+          pageCount: indexing.pageCount,
+        },
+        indexing,
+      });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
@@ -182,6 +195,24 @@ router.get("/:id/download", requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+// POST /api/notes/:id/reindex - re-chunk and re-embed an existing PDF note
+router.post("/:id/reindex", requireAuth, requireTeacher, async (req: AuthRequest, res) => {
+  try {
+    const whereClause =
+      req.user!.role === "ADMIN"
+        ? { id: req.params.id }
+        : { id: req.params.id, uploadedByTeacherId: req.user!.id };
+    const note = await prisma.notes.findFirst({ where: whereClause });
+    if (!note) {
+      return res.status(404).json({ error: "Note not found or unauthorized" });
+    }
+    const indexing = await indexNotePdf(note.id);
+    res.json({ indexing });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // GET /api/notes - list notes visible to caller
 router.get("/", requireAuth, async (req: AuthRequest, res) => {
   try {
@@ -210,9 +241,27 @@ router.get("/", requireAuth, async (req: AuthRequest, res) => {
             : teacherSubjectFilter,
           moduleNumber: module ? Number(module) : undefined,
         },
+        include: {
+          document: {
+            select: {
+              id: true,
+              indexStatus: true,
+              pageCount: true,
+              _count: { select: { chunks: true } },
+            },
+          },
+        },
         orderBy: [{ subjectCode: "asc" }, { moduleNumber: "asc" }, { createdAt: "desc" }],
       });
-      return res.json({ notes });
+      return res.json({
+        notes: notes.map(({ document, ...rest }) => ({
+          ...rest,
+          documentId: document?.id ?? null,
+          indexStatus: document?.indexStatus ?? "pending",
+          pageCount: document?.pageCount ?? 0,
+          chunkCount: document?._count.chunks ?? 0,
+        })),
+      });
     }
 
     // Student notes listing
@@ -238,20 +287,42 @@ router.get("/", requireAuth, async (req: AuthRequest, res) => {
           : undefined,
         moduleNumber: module ? Number(module) : undefined,
       },
+      include: {
+        document: {
+          select: {
+            id: true,
+            indexStatus: true,
+            pageCount: true,
+            _count: { select: { chunks: true } },
+          },
+        },
+      },
       orderBy: [{ subjectCode: "asc" }, { moduleNumber: "asc" }, { createdAt: "desc" }],
     });
 
-    res.json({ notes });
+    res.json({
+      notes: notes.map(({ document, ...rest }) => ({
+        ...rest,
+        documentId: document?.id ?? null,
+        indexStatus: document?.indexStatus ?? "pending",
+        pageCount: document?.pageCount ?? 0,
+        chunkCount: document?._count.chunks ?? 0,
+      })),
+    });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// DELETE /api/notes/:id - teacher deletes note
+// DELETE /api/notes/:id - teacher deletes note (cascades Document + DocumentChunk)
 router.delete("/:id", requireAuth, requireTeacher, async (req: AuthRequest, res) => {
   try {
+    const whereClause =
+      req.user!.role === "ADMIN"
+        ? { id: req.params.id }
+        : { id: req.params.id, uploadedByTeacherId: req.user!.id };
     const note = await prisma.notes.findFirst({
-      where: { id: req.params.id, uploadedByTeacherId: req.user!.id },
+      where: whereClause,
     });
 
     if (!note) {

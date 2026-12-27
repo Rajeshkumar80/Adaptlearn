@@ -21,7 +21,15 @@ interface ChatMessage {
   content: string | Record<string, unknown>;
   thinking?: string;
   thinkingMs?: number;
-  chunks?: { id: string; title: string; similarity: number; moduleNumber: number | null }[];
+  chunks?: {
+    id: string;
+    title: string;
+    similarity: number;
+    moduleNumber: number | null;
+    pageNumber?: number | null;
+    fileUrl?: string;
+    docType?: string;
+  }[];
   diagrams?: { tag: string; url: string; topic: string; caption: string }[];
   quiz?: { topicId: string | null; questions: QuizQuestion[] };
   pyqList?: PYQItem[];
@@ -854,14 +862,34 @@ export default function TutorPage() {
                       {m.chunks && m.chunks.length > 0 && (
                         <div className="mt-3 flex flex-wrap items-center gap-1.5">
                           <BookOpen className="h-3 w-3 text-[var(--text-muted)]" />
-                          {m.chunks.map(c => (
-                            <span
-                              key={c.id}
-                              className="rounded-full border border-[var(--border-default)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]"
-                            >
-                              {c.title}{c.moduleNumber ? ` M${c.moduleNumber}` : ""} · {c.similarity.toFixed(2)}
-                            </span>
-                          ))}
+                          {m.chunks.map(c => {
+                            const isPdf = Boolean(c.fileUrl && c.fileUrl.startsWith("/api/notes/stream/"));
+                            const label = `${c.title}${c.moduleNumber ? ` M${c.moduleNumber}` : ""} · ${c.similarity.toFixed(2)}`;
+                            if (isPdf) {
+                              const token = getToken();
+                              const href = `${BACKEND_URL}${c.fileUrl}${token ? `?token=${encodeURIComponent(token)}` : ""}${c.pageNumber ? `#page=${c.pageNumber}` : ""}`;
+                              return (
+                                <a
+                                  key={c.id}
+                                  href={href}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="rounded-full border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)] hover:underline"
+                                  title="Open source PDF note"
+                                >
+                                  PDF: {label}
+                                </a>
+                              );
+                            }
+                            return (
+                              <span
+                                key={c.id}
+                                className="rounded-full border border-[var(--border-default)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]"
+                              >
+                                {label}
+                              </span>
+                            );
+                          })}
                         </div>
                       )}
 

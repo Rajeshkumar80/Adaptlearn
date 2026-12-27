@@ -6,7 +6,7 @@ import path from "path";
 import { prisma } from "../db";
 import { requireAuth, AuthRequest } from "../middleware/auth";
 import rateLimit from "express-rate-limit";
-import { executeRAG, retrieveKnowledgeCandidates, retrievePYQs } from "../services/ragService";
+import { executeHybridRAG, retrieveKnowledgeCandidates, retrievePYQs } from "../services/ragService";
 import { sanitizeAndEnrichAnswer, StructuredAnswer } from "../services/answerSynthesizer";
 import { applyVerifiedSolutions } from "../services/verifiedSolutions";
 import { validateGrounding, validateRequirementCoverage, GroundingValidationResult } from "../services/groundingValidator";
@@ -17,12 +17,13 @@ import { resolveDiagramDecision, DiagramDecision } from "../services/diagramServ
 import { isCodeQuestion, resolveCodePipeline } from "../services/codePipeline";
 import { retrieveFormulaForQuery } from "../services/formulaService";
 import { evaluateConceptCompleteness } from "../services/completenessValidator";
+import { geminiChat } from "../services/geminiClient";
+import { openaiChat } from "../services/openaiClient";
 
 const router = Router();
 const aiLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false });
 
-// ── Ollama & Groq config ───────────────────────────────────────────────────────
-const GROQ_API_KEY = process.env.GROQ_API_KEY || "";
+// ── LLM provider config (keys live strictly in backend/.env) ─────────────────
 
 // ── Query Deconstruction for Combined / Multi-Part Student Questions ─────────
 export interface DeconstructedPrompt {
@@ -86,10 +87,60 @@ export function detectQuestionType(question: string): string {
   return "explain";
 }
 
-// Render a real conceptual diagram in chat; cite the textbook figure when one matched.
+function normalizeAiMermaid(raw?: string): string {
+  if (!raw) return "";
+  return raw
+    .replace(/\\n/g, "\n")
+    .replace(/^```(?:mermaid)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .replace(/\(\(\["([^"]*)"\]\)\)/g, '((("$1")))')
+    .replace(/\[\["\[\[([^\]]+)\]\]\s*([^"]*)"\]\]/g, '[["$1 $2"]]')
+    .replace(/\{\{"<<([^>]+)>>\s*([^"]*)"\}\}/g, '{{"$1 $2"}}')
+    .trim();
+}
+
+function isUsableAiMermaid(code: string): boolean {
+  if (!code || code.length < 25) return false;
+  const hasHeader = /^\s*(flowchart|graph|erDiagram|sequenceDiagram|classDiagram|stateDiagram|stateDiagram-v2|mindmap|pie|gantt)\b/m.test(code);
+  const hasEdge = /-->|---|===|-\.->|<-->|\|\|--|--o\{|\}o--|--\||:>>|->/.test(code);
+  // Reject trivial 1-edge placeholder diagrams like "A --> B"
+  const lines = code.split("\n").map((l) => l.trim()).filter(Boolean);
+  return hasHeader && (hasEdge || /^\s*(erDiagram|mindmap|pie)\b/m.test(code)) && lines.length >= 3;
+}
+
+// Prefer the AI model's own custom Mermaid diagram whenever there is no curated
+// template (generic fallback) or the student asked for a specific diagram; use
+// the curated template when the model omitted or emitted a trivial diagram.
 function applyDiagramDecision(candidate: StructuredAnswer, decision: DiagramDecision) {
+  const aiCode = normalizeAiMermaid(candidate.ai_diagram?.mermaid_code);
+  const aiDiagramValid = isUsableAiMermaid(aiCode);
   const spec = decision.generatedDiagram;
-  if (!spec) return;
+
+  if (aiDiagramValid && (!spec || spec.isGenericFallback)) {
+    candidate.ai_diagram = {
+      title: candidate.ai_diagram?.title || spec?.title || `${candidate.topic || "Topic"} Diagram`,
+      mermaid_code: aiCode,
+      exam_sketch_guide:
+        candidate.ai_diagram?.exam_sketch_guide ||
+        spec?.drawingGuide ||
+        "Sketch each node and labeled connection neatly in your VTU answer sheet.",
+    };
+    return;
+  }
+
+  if (!spec) {
+    if (aiDiagramValid) {
+      candidate.ai_diagram = {
+        title: candidate.ai_diagram?.title || `${candidate.topic || "Topic"} Diagram`,
+        mermaid_code: aiCode,
+        exam_sketch_guide:
+          candidate.ai_diagram?.exam_sketch_guide ||
+          "Sketch each node and labeled connection neatly in your VTU answer sheet.",
+      };
+    }
+    return;
+  }
+
   const caption = (decision.sourceDiagram?.caption || "").replace(/\s+/g, " ").trim().slice(0, 140);
   // The diagram map contains noisy non-caption text; only cite real figure captions.
   const sourceRef = decision.useSourceDiagram && /^(fig|figure)\b/i.test(caption)
@@ -97,7 +148,7 @@ function applyDiagramDecision(candidate: StructuredAnswer, decision: DiagramDeci
     : "";
   candidate.ai_diagram = {
     title: spec.title,
-    mermaid_code: spec.mermaidCode,
+    mermaid_code: normalizeAiMermaid(spec.mermaidCode),
     exam_sketch_guide: `${sourceRef}${spec.drawingGuide}`,
   };
 }
@@ -147,7 +198,7 @@ Required JSON Structure:
   ],
   "ai_diagram": {
     "title": "Clean diagram title",
-    "mermaid_code": "flowchart TD\\n  A --> B",
+    "mermaid_code": "Valid Mermaid v11/v12 code (e.g. flowchart TD, erDiagram, sequenceDiagram, stateDiagram-v2). ALWAYS double-quote node labels containing spaces, parentheses, or braces, e.g. A[\"Label (Info)\"]. Never use (([\"...\"])) — use (((\"...\"))) for double circle or ([\"...\"] ) for stadium. Define every classDef you reference.",
     "exam_sketch_guide": "Step-by-step exam sheet drawing instructions"
   }
 }
@@ -157,90 +208,133 @@ Output ONLY the JSON object. No markdown code blocks, no text outside.`;
 //    generation queue, abort propagation, no destructive 25s timeout) ─────────
 import { ollamaGenerate } from "../services/ollamaClient";
 
-// ── Fast Cloud LLM Fallback (Groq) ────────────────────────────────────────────
-function groqChat(
-  messages: { role: string; content: string }[],
-  timeout = 25000
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (!GROQ_API_KEY) {
-      reject(new Error("No Groq API key configured"));
-      return;
-    }
+const FALLBACK_SYSTEM = `You are AdaptLearn, an authoritative Visvesvaraya Technological University (VTU) examination tutor (2022 Scheme, CSE).
 
-    const body = JSON.stringify({
-      model: "qwen/qwen3.8-27b",
-      messages,
-      temperature: 0.2,
-      max_tokens: 1500,
-      response_format: { type: "json_object" },
-    });
+No exact chunk from the local indexed PDFs matched the student's query, so answer directly using accurate, well-established VTU / Computer Science textbook knowledge.
 
-    const req = https.request(
-      {
-        hostname: "api.groq.com",
-        path: "/openai/v1/chat/completions",
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${GROQ_API_KEY}`,
-          "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(body),
-        },
-      },
-      (res) => {
-        let data = "";
-        res.on("data", d => (data += d));
-        res.on("end", () => {
-          try {
-            const parsed = JSON.parse(data);
-            const content = parsed?.choices?.[0]?.message?.content || "";
-            resolve(content);
-          } catch {
-            reject(new Error("Failed to parse Groq response"));
-          }
-        });
-      }
-    );
-    req.setTimeout(timeout, () => {
-      req.destroy();
-      reject(new Error("Groq timeout"));
-    });
-    req.on("error", reject);
-    req.write(body);
-    req.end();
-  });
+Strict Rules:
+- Give a complete, clear, technically accurate, student-friendly VTU examination answer.
+- Cover every part of the student's question explicitly (especially when [MANDATORY QUESTION REQUIREMENTS] is present).
+- Follow the requested mark depth (2M: concise definition + key points; 5M: definition + explanation + example; 10M/15M: detailed breakdown + working + comparison/table + conclusion).
+- For calculations or numericals, show every formula, substitution, and final numeric answer.
+- Do NOT invent exam years, paper citations, PDF page numbers, or claims that a question appeared in a specific past paper.
+- Do NOT add generic filler.
+- If the question is completely outside computer science/engineering/VTU academics, still answer concisely and politely from general knowledge while noting it is outside the VTU CSE syllabus.
+
+Required JSON Structure:
+{
+  "question": string,
+  "subject_code": string,
+  "topic": string,
+  "module": integer (1-5),
+  "marks": integer,
+  "co_reference": string,
+  "sections": [
+    {"type": "definition" | "explanation" | "how_it_works" | "example" | "comparison" | "conclusion", "heading": string, "text": string}
+  ],
+  "ai_diagram": {
+    "title": "Clean diagram title",
+    "mermaid_code": "Valid Mermaid v11/v12 code (e.g. flowchart TD, erDiagram, sequenceDiagram, stateDiagram-v2). ALWAYS double-quote node labels containing spaces, parentheses, or braces, e.g. A[\"Label (Info)\"]. Never use (([\"...\"])) — use (((\"...\"))) for double circle or ([\"...\"] ) for stadium. Define every classDef you reference.",
+    "exam_sketch_guide": "Step-by-step exam sheet drawing instructions"
+  }
 }
+Output ONLY the JSON object. No markdown code blocks, no text outside.`;
 
 // ── Multi-Tier Resilient LLM Invoker ──────────────────────────────────────────
-// Streaming mode (onToken): Ollama only — silently switching to Groq after the
-// student has already seen local-model tokens would be incoherent.
-// Buffered mode: Ollama → Groq fallback, as before.
+// Order (default): Gemini API (auto-failover across keys 1..N) → OpenAI API → Local Ollama.
+// Set LLM_PROVIDER=openai or LLM_PROVIDER=ollama to change the primary tier.
+// Always used AFTER RAG retrieval: arranges retrieved chunks when found, or
+// answers directly from VTU knowledge when RAG finds no exact match.
 async function callLLM(
   messages: { role: string; content: string }[],
   opts: { onToken?: (t: string) => void; signal?: AbortSignal } = {}
 ): Promise<string> {
-  try {
-    const raw = await ollamaGenerate(messages, {
-      temperature: 0.25,
-      numCtx: 3072,
-      numPredict: 1200,
-      onToken: opts.onToken,
-      signal: opts.signal,
-    });
-    if (raw && raw.trim().length > 50) return raw;
-    if (opts.onToken && raw.length === 0) throw new Error("Ollama returned no output");
-  } catch (err) {
-    if (opts.onToken) throw err;
-    // Local Ollama offline or failed; fall through to Groq (buffered mode only)
-  }
+  const providerPref = (process.env.LLM_PROVIDER || "").toLowerCase();
+  const hasGemini = Boolean(
+    (
+      process.env.GEMINI_API_KEY ||
+      process.env.GEMINI_API_KEY_2 ||
+      process.env.GEMINI_API_KEY_3 ||
+      process.env.GEMINI_API_KEY_4 ||
+      process.env.GEMINI_API_KEYS ||
+      ""
+    ).trim()
+  );
+  const hasOpenAI = Boolean((process.env.OPENAI_API_KEY || "").trim());
 
-  if (!opts.onToken) {
+  const tryGemini = async (): Promise<string | null> => {
+    if (!hasGemini || opts.signal?.aborted) return null;
     try {
-      const raw = await groqChat(messages, 20000);
-      if (raw && raw.trim().length > 50) return raw;
-    } catch {
-      // Groq offline; fall through to deterministic synthesizer
+      const raw = await geminiChat(messages, 18_000);
+      if (raw && raw.trim().length > 50) {
+        opts.onToken?.(raw);
+        return raw;
+      }
+    } catch (err) {
+      console.warn(
+        "[LLM] Gemini API pool unavailable, falling back:",
+        err instanceof Error ? err.message : String(err)
+      );
     }
+    return null;
+  };
+
+  const tryOpenAI = async (): Promise<string | null> => {
+    if (!hasOpenAI || opts.signal?.aborted) return null;
+    try {
+      const raw = await openaiChat(messages, 25_000);
+      if (raw && raw.trim().length > 50) {
+        opts.onToken?.(raw);
+        return raw;
+      }
+    } catch (err) {
+      console.warn(
+        "[LLM] OpenAI API unavailable, falling back:",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+    return null;
+  };
+
+  let emittedAny = false;
+  const wrappedOnToken = opts.onToken
+    ? (t: string) => {
+        emittedAny = true;
+        opts.onToken!(t);
+      }
+    : undefined;
+
+  const tryOllama = async (): Promise<string | null> => {
+    try {
+      const raw = await ollamaGenerate(messages, {
+        temperature: 0.25,
+        numCtx: 3072,
+        numPredict: 1200,
+        onToken: wrappedOnToken,
+        signal: opts.signal,
+      });
+      if (raw && raw.trim().length > 50) return raw;
+      if (emittedAny) return raw;
+    } catch (err) {
+      if (emittedAny || opts.signal?.aborted) throw err;
+      console.warn(
+        "[LLM] Ollama unavailable, falling back:",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+    return null;
+  };
+
+  const tiers =
+    providerPref === "ollama"
+      ? [tryOllama, tryGemini, tryOpenAI]
+      : providerPref === "openai"
+        ? [tryOpenAI, tryGemini, tryOllama]
+        : [tryGemini, tryOpenAI, tryOllama];
+
+  for (const runTier of tiers) {
+    const result = await runTier();
+    if (result) return result;
   }
 
   return "";
@@ -579,9 +673,11 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
     // 3. Deconstruct combined multi-part questions
     const deconstructed = deconstructStudentPrompt(question);
 
-    // 4. Execute RAG pipeline over canonical knowledge base
+    // 4. Execute hybrid RAG pipeline (pgvector semantic + full-text + knowledge/ lexical)
     const tRetrieval0 = Date.now();
-    const ragResult = executeRAG(resolvedSubject, question, moduleNumber);
+    const ragResult = await executeHybridRAG(resolvedSubject, question, moduleNumber);
+    const effectiveSubject = ragResult.subjectCode || resolvedSubject;
+    analysis.subject = effectiveSubject;
     const detectedModule = moduleNumber ?? ragResult.moduleNumber ?? analysis.module ?? 1;
 
     // 5. Candidate Reranking & Dynamic Context Allocation (Tasks 9, 10, 11, 12, 26)
@@ -592,7 +688,7 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
     const completeness = evaluateConceptCompleteness(analysis.topic, combinedCandidateText);
     if (!completeness.isComplete && completeness.targetedSubtopicQueries.length > 0) {
       for (const subQuery of completeness.targetedSubtopicQueries) {
-        const extraChunks = retrieveKnowledgeCandidates(resolvedSubject, subQuery, detectedModule);
+        const extraChunks = retrieveKnowledgeCandidates(effectiveSubject, subQuery, detectedModule);
         for (const ec of extraChunks) {
           if (!rankedCandidates.some(rc => rc.id === ec.id)) {
             rankedCandidates.push({
@@ -600,7 +696,7 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
               finalScore: (ec.rawScore || 10) * 1.15,
               contentType: "primary_module",
               provenance: {
-                subject: resolvedSubject,
+                subject: effectiveSubject,
                 module: ec.moduleNumber,
                 sourceFile: ec.sourceFile,
                 contentType: "primary_module",
@@ -617,7 +713,7 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
 
     // 6. Diagram Intelligence (Tasks 13–18)
     const diagramDecision = resolveDiagramDecision(
-      resolvedSubject,
+      effectiveSubject,
       question,
       analysis.topic,
       qType,
@@ -626,17 +722,17 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
     );
 
     // 7. Numerical & Formula Pipeline (Tasks 20 & 21)
-    const formula = retrieveFormulaForQuery(question, resolvedSubject);
+    const formula = retrieveFormulaForQuery(question, effectiveSubject);
 
     // Observability Logging (Tasks 22 & 31)
     console.log(
-      `[RAG /ask] Query: "${question.slice(0, 50)}" | Subject: ${resolvedSubject} | Module: ${detectedModule} | Type: ${qType} | Depth: ${analysis.estimatedDepth} | Confidence: ${dynamicRetrieval.retrievalConfidence} | Budget: ${dynamicRetrieval.allocatedBudget}c`
+      `[RAG /ask] Query: "${question.slice(0, 50)}" | Subject: ${effectiveSubject} | Module: ${detectedModule} | Type: ${qType} | Depth: ${analysis.estimatedDepth} | Confidence: ${dynamicRetrieval.retrievalConfidence} | Budget: ${dynamicRetrieval.allocatedBudget}c`
     );
 
     // Retrieval stage finished — surface real timings to streaming clients
     const retrievalMs = Date.now() - tRetrieval0;
     hooks.onPhase?.("retrieval_done", {
-      subject: resolvedSubject,
+      subject: effectiveSubject,
       module: detectedModule,
       questionType: qType,
       confidence: dynamicRetrieval.retrievalConfidence,
@@ -650,12 +746,12 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
 
     // Fetch related topic from DB for BKT binding
     let topic = await prisma.topic.findFirst({
-      where: { subjectCode: resolvedSubject, ...(moduleNumber ? { moduleNumber } : {}) },
+      where: { subjectCode: effectiveSubject, ...(moduleNumber ? { moduleNumber } : {}) },
       orderBy: { order: "asc" },
     });
     if (!topic) {
       topic = await prisma.topic.findFirst({
-        where: { subjectCode: resolvedSubject },
+        where: { subjectCode: effectiveSubject },
         orderBy: { order: "asc" },
       });
     }
@@ -663,46 +759,28 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
       topic = await prisma.topic.findFirst({ orderBy: { id: "asc" } });
     }
 
-    // 8. Negative Test & Empty Context Handling (Task 20)
-    if (!ragResult.hasContext && ragResult.retrievedChunks.length === 0) {
-      console.log(`[RAG /ask] Insufficient context for "${question}" in ${resolvedSubject}`);
-      const fallbackAnswer: StructuredAnswer = {
-        question,
-        subject_code: resolvedSubject,
-        topic: deconstructed.cleanTopicName || topic?.name || question,
+    // 8. RAG Miss → Direct Gemini (keys 1..N) / OpenAI / Ollama fallback (never say "Not Found")
+    const isModelFallback = !ragResult.hasContext && ragResult.retrievedChunks.length === 0;
+    if (isModelFallback) {
+      console.log(
+        `[RAG /ask] No matching chunks for "${question.slice(0, 60)}" in ${effectiveSubject} — falling back to Ollama/API VTU model`
+      );
+      hooks.onPhase?.("retrieval_done", {
+        subject: effectiveSubject,
         module: detectedModule,
-        marks: detectedMarks,
-        co_reference: `CO${detectedModule}`,
-        sections: [
-          {
-            type: "insufficient_context",
-            heading: "Notice: Topic Not Found in VTU Syllabus Knowledge Base",
-            text: `The query "${question}" does not match syllabus topics or indexed materials in the knowledge base for ${resolvedSubject} (Module ${detectedModule}). Please verify the subject code or select a topic from the VTU curriculum.`,
-            key_terms: [resolvedSubject],
-          },
-        ],
-      };
-
-      return {
-        answer:                 fallbackAnswer,
-        retrievedChunks:        [],
-        diagrams:               [],
-        pyqList:                [],
-        previousYearQuestions:  [],
-        modelPaperQuestions:    [],
-        isImportantTopic:       false,
-        importanceSummary:      "No syllabus reference found for this query.",
-        followUpQuiz:           { topicId: topic?.id ?? null, questions: [] },
-        groundingValidation:    { valid: false, score: 0.0, reason: "Insufficient syllabus context" },
-        provenance:             [],
-        retrievalConfidence:    "NONE",
-        diagramDecision,
-        questionAnalysis:       analysis,
-      };
+        questionType: qType,
+        confidence: "MODEL_FALLBACK",
+        retrievalMs,
+        chunks: [],
+        diagrams: [],
+        pyqList: [],
+        isImportantTopic: false,
+        importanceSummary: "No exact indexed chunk matched — answering via VTU AI model.",
+      });
     }
 
     // 9. Build structured context-augmented user prompt (Tasks 11 & 14)
-    let promptHeader = `[${resolvedSubject} Module ${detectedModule} — ${detectedMarks} Marks VTU Question — Type: ${qType.toUpperCase()}]`;
+    let promptHeader = `[${effectiveSubject} Module ${detectedModule} — ${detectedMarks} Marks VTU Question — Type: ${qType.toUpperCase()}]`;
     if (deconstructed.isMultiPart) {
       promptHeader += `\nNote: The student asked a multi-part question with ${deconstructed.subQuestionsSummary.length} specific requirements:\n${deconstructed.subQuestionsSummary.map((s, idx) => `  ${idx + 1}. ${s}`).join("\n")}\nYou MUST explicitly answer all sub-parts!`;
     }
@@ -710,7 +788,9 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
       promptHeader += `\n\n[MANDATORY QUESTION REQUIREMENTS]\nThe question contains ${analysis.requirements.length} mandatory requirements:\n${analysis.requirements.map((r, idx) => `  ${idx + 1}. ${r}`).join("\n")}\nAddress every requirement explicitly. Do not merge or silently omit any of them.`;
     }
 
-    let contextSnippet = dynamicRetrieval.contextString || ragResult.structuredContext || ragResult.textbookExcerpt;
+    let contextSnippet = isModelFallback
+      ? ""
+      : dynamicRetrieval.contextString || ragResult.structuredContext || ragResult.textbookExcerpt;
     if (formula && analysis.requiresCalculation) {
       contextSnippet = `[VERIFIED VTU FORMULA: ${formula.formulaName}]\nFormula: ${formula.formulaPlainText}\nLaTeX: ${formula.formulaLatex}\nVariables:\n${formula.variables.map(v => `  - ${v.name}: ${v.description} (${v.unit || ""})`).join("\n")}\nWorked Solution Guide:\n${formula.sampleCalculation}\n\n${contextSnippet}`;
     }
@@ -718,11 +798,13 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
     let userPromptWithRAG = `${promptHeader}\nQuestion: ${question}\n\n`;
     if (contextSnippet) {
       userPromptWithRAG += `Authoritative Syllabus Reference Context:\n${contextSnippet.slice(0, dynamicRetrieval.allocatedBudget)}\n\n`;
+    } else if (isModelFallback) {
+      userPromptWithRAG += `No exact passage was retrieved from local PDF chunks. Answer accurately using standard VTU 2022 Scheme / Computer Science textbook knowledge. Do not invent citations or past paper years.\n\n`;
     }
-    if (ragResult.previousYearQuestions && ragResult.previousYearQuestions.length > 0) {
+    if (!isModelFallback && ragResult.previousYearQuestions && ragResult.previousYearQuestions.length > 0) {
       userPromptWithRAG += `[PREVIOUS YEAR QUESTIONS (VERIFIED EXAMS)]\n${ragResult.previousYearQuestions.slice(0, 3).map(p => `• ${p.paper} (${p.marks}M): ${p.question}`).join("\n")}\n\n`;
     }
-    if (ragResult.modelPaperQuestions && ragResult.modelPaperQuestions.length > 0) {
+    if (!isModelFallback && ragResult.modelPaperQuestions && ragResult.modelPaperQuestions.length > 0) {
       userPromptWithRAG += `[MODEL PAPER QUESTIONS (PRACTICE ONLY)]\n${ragResult.modelPaperQuestions.slice(0, 2).map(m => `• ${m.paper} (${m.marks}M): ${m.question}`).join("\n")}\n\n`;
     }
     if (diagramDecision.requiresDiagram || diagramDecision.diagramHelpful) {
@@ -730,7 +812,9 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
         userPromptWithRAG += `[DIAGRAM GUIDANCE]\nInclude the verified diagram: ${diagramDecision.generatedDiagram.title}\n\n`;
       }
     }
-    userPromptWithRAG += `Provide an accurate, technically sound ${detectedMarks}-marks VTU answer grounded in the reference context. Return valid JSON matching the system schema.`;
+    userPromptWithRAG += isModelFallback
+      ? `Provide a complete, accurate ${detectedMarks}-marks VTU-style answer. Return valid JSON matching the system schema.`
+      : `Arrange and synthesize the retrieved RAG reference chunks above into a clear, accurate, well-structured ${detectedMarks}-marks VTU answer covering every part of the question. Preserve exact facts from the chunks, add brief clarifying explanations only where a sub-part needs it, and return valid JSON matching the system schema.`;
 
     // 7. Invoke Multi-Tier Resilient LLM with Controlled Retries (Tasks 15 & 16)
     let enrichedAnswer: StructuredAnswer | null = null;
@@ -748,11 +832,12 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
     // latency (3x90s at 12 tok/s) for marginal quality; score is flagged instead.
     const maxRetries = hooks.onToken ? 0 : 1;
     let currentPrompt = userPromptWithRAG;
+    const activeSystemPrompt = isModelFallback ? FALLBACK_SYSTEM : SYSTEM;
 
     const tLlm0 = Date.now();
     while (retryCount <= maxRetries) {
       const messages = [
-        { role: "system", content: SYSTEM },
+        { role: "system", content: activeSystemPrompt },
         { role: "user",   content: currentPrompt },
       ];
 
@@ -761,20 +846,31 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
       const parsedByModel = parseJsonAnswer(raw);
       let parsed = parsedByModel;
       if (!parsed || typeof parsed !== "object") {
+        // If RAG missed and the model returned plain prose, keep the model text instead of discarding it.
+        const trimmedRaw = raw.trim();
         parsed = {
           question,
-          subject_code: resolvedSubject,
+          subject_code: effectiveSubject,
           topic: deconstructed.cleanTopicName || topic?.name || question,
           module: detectedModule,
           marks: detectedMarks,
           co_reference: `CO${detectedModule}`,
-          sections: [],
+          sections:
+            isModelFallback && trimmedRaw.length > 40
+              ? [
+                  {
+                    type: "explanation",
+                    heading: `${deconstructed.cleanTopicName || question}`,
+                    text: trimmedRaw,
+                  },
+                ]
+              : [],
         };
       }
 
       // Baseline metadata
       parsed.question     = question;
-      parsed.subject_code = resolvedSubject;
+      parsed.subject_code = effectiveSubject;
       parsed.module       = detectedModule;
       parsed.marks        = detectedMarks;
       const coMatch = String(parsed.co_reference || "").match(/\bCO[1-5]\b/i);
@@ -783,7 +879,7 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
 
       const candidate = sanitizeAndEnrichAnswer(
         parsed as StructuredAnswer,
-        resolvedSubject,
+        effectiveSubject,
         question,
         contextSnippet,
         detectedMarks
@@ -800,7 +896,7 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
         candidate,
         contextSnippet,
         question,
-        resolvedSubject,
+        effectiveSubject,
         candidate.topic
       );
 
@@ -834,8 +930,8 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
 
       if (!enrichedAnswer) {
         enrichedAnswer = sanitizeAndEnrichAnswer(
-          { question, subject_code: resolvedSubject, module: detectedModule, marks: detectedMarks, sections: [] } as any,
-          resolvedSubject,
+          { question, subject_code: effectiveSubject, module: detectedModule, marks: detectedMarks, sections: [] } as any,
+          effectiveSubject,
           question,
           contextSnippet,
           detectedMarks
@@ -849,10 +945,10 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
     // generation (~30-90s) to every answer. Revisit only if curated quality
     // measurably disappoints — then run it async AFTER the answer returns.
     const followUpQuiz: { topicId: string | null; questions: any[] } = {
-      topicId: topic?.id ?? `${resolvedSubject}-m1-t1`,
+      topicId: topic?.id ?? `${effectiveSubject}-m1-t1`,
       questions: generateCuratedTopicQuestions(
         enrichedAnswer.topic || deconstructed.cleanTopicName || question,
-        resolvedSubject,
+        effectiveSubject,
         question
       ),
     };
@@ -868,17 +964,28 @@ async function runAskPipeline(input: AskInput, hooks: AskHooks = {}): Promise<Re
       previousYearQuestions:  ragResult.previousYearQuestions,
       modelPaperQuestions:    ragResult.modelPaperQuestions,
       isImportantTopic:       ragResult.isImportantTopic,
-      importanceSummary:      ragResult.importanceSummary,
+      importanceSummary:      isModelFallback
+        ? "Generated by VTU AI model (no exact indexed chunk matched — verify against official syllabus notes)."
+        : ragResult.importanceSummary,
       followUpQuiz,
-      groundingValidation: {
-        valid: lastValidation.valid,
-        score: lastValidation.groundingScore,
-        unsupportedClaims: lastValidation.unsupportedClaims,
-        reason: lastValidation.reason,
-      },
+      groundingValidation: isModelFallback
+        ? {
+            valid: true,
+            score: 0,
+            unsupportedClaims: [],
+            reason: "Model fallback used (Ollama/API) because no exact indexed chunk matched.",
+          }
+        : {
+            valid: lastValidation.valid,
+            score: lastValidation.groundingScore,
+            unsupportedClaims: lastValidation.unsupportedClaims,
+            reason: lastValidation.reason,
+          },
       // Phase 4 enrichments
-      provenance:             dynamicRetrieval.provenanceSummary,
-      retrievalConfidence:    dynamicRetrieval.retrievalConfidence,
+      provenance:             isModelFallback
+        ? ["VTU AI Model Fallback (Ollama / API — no matching indexed chunk)"]
+        : dynamicRetrieval.provenanceSummary,
+      retrievalConfidence:    isModelFallback ? "MODEL_FALLBACK" : dynamicRetrieval.retrievalConfidence,
       diagramDecision,
       questionAnalysis:       analysis,
       formula:                formula ?? undefined,

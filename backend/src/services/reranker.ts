@@ -43,8 +43,14 @@ export function rerankCandidates(
     const cType = inferContentType(c.sourceFile);
     let score = c.rawScore ?? (c.similarity * 30);
 
+    if (c.isTeacherNote) {
+      score += 6;
+    }
+    if ((c.vectorSimilarity ?? 0) >= 0.6) {
+      score += c.vectorSimilarity! * 18;
+    }
     if (!validation.isValid) {
-      score = validation.isCrossDomainContaminated ? -100 : Math.min(score * 0.2, 5);
+      score = validation.isCrossDomainContaminated ? -100 : Math.min(score * 0.25, 8);
     } else {
       score += validation.score * 0.5;
 
@@ -134,7 +140,9 @@ export function allocateDynamicContext(
       `[SOURCE: ${c.sourceFile} | Module ${c.moduleNumber ?? 1} | Type: ${c.contentType.toUpperCase()}]\n${chunkText}`
     );
 
-    const provLabel = `${analysis.subject} Module ${c.moduleNumber ?? 1} (${c.sourceFile.split("/").pop()})`;
+    const provLabel = c.pageNumber
+      ? `${c.subjectCode || analysis.subject} ${c.title}`
+      : `${c.subjectCode || analysis.subject} Module ${c.moduleNumber ?? 1} (${c.sourceFile.split("/").pop()})`;
     if (!provenanceSummary.includes(provLabel)) {
       provenanceSummary.push(provLabel);
     }

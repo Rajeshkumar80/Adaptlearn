@@ -195,10 +195,18 @@ model Document {
   fileUrl             String
   docType             String          @default("notes")
   uploadedByTeacherId String?
+  noteId              String?         @unique
+  note                Notes?          @relation("NoteDocument", fields: [noteId], references: [id], onDelete: Cascade)
+  contentHash         String?
+  indexStatus         String          @default("pending")
+  pageCount           Int             @default(0)
   chunks              DocumentChunk[]
   pageImages          PageImage[]
 
   createdAt DateTime @default(now())
+
+  @@index([subjectCode])
+  @@index([docType])
 }
 
 model DocumentChunk {
@@ -242,6 +250,7 @@ model Notes {
   uploadedBy          User     @relation("NotesUploadedBy", fields: [uploadedByTeacherId], references: [id], onDelete: Cascade)
   classId             String?
   class               Class?   @relation(fields: [classId], references: [id], onDelete: Cascade)
+  document            Document? @relation("NoteDocument")
 
   createdAt DateTime @default(now())
 }

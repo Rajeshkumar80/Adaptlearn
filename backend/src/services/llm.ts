@@ -1,11 +1,11 @@
 import http from "http";
-import https from "https";
 import { z } from "zod";
+import { geminiChat } from "./geminiClient";
+import { openaiChat } from "./openaiClient";
 
 const OLLAMA_HOST = process.env.OLLAMA_HOST || "127.0.0.1";
 const OLLAMA_PORT = Number(process.env.OLLAMA_PORT || 11434);
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL || "llama3.1:8b";
-const GROQ_API_KEY = process.env.GROQ_API_KEY || "";
 
 const userRateLimits = new Map<string, { count: number; resetAt: number }>();
 
@@ -72,59 +72,9 @@ async function callOllama(messages: { role: string; content: string }[], timeout
   });
 }
 
-async function callGroq(messages: { role: string; content: string }[], timeoutMs = 15000): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (!GROQ_API_KEY) {
-      reject(new Error("No Groq API key configured"));
-      return;
-    }
-    const payload = JSON.stringify({
-      model: process.env.GROQ_MODEL || "qwen/qwen3.8-27b",
-      messages,
-      temperature: 0.1,
-      response_format: { type: "json_object" },
-    });
-
-    const req = https.request(
-      {
-        hostname: "api.groq.com",
-        path: "/openai/v1/chat/completions",
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${GROQ_API_KEY}`,
-          "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(payload),
-        },
-      },
-      (res) => {
-        let raw = "";
-        res.on("data", (chunk) => (raw += chunk));
-        res.on("end", () => {
-          try {
-            const parsed = JSON.parse(raw);
-            if (res.statusCode && res.statusCode >= 400) {
-              reject(new Error(`Groq HTTP ${res.statusCode}: ${parsed?.error?.message || raw}`));
-              return;
-            }
-            resolve(parsed?.choices?.[0]?.message?.content || "");
-          } catch {
-            reject(new Error("Failed to parse Groq response"));
-          }
-        });
-      }
-    );
-    req.setTimeout(timeoutMs, () => {
-      req.destroy();
-      reject(new Error("Groq timeout"));
-    });
-    req.on("error", reject);
-    req.write(payload);
-    req.end();
-  });
-}
-
 /**
- * Universal LLM gateway with timeout, 1 retry, multi-tier fallback, and schema validation.
+ * Universal LLM gateway with multi-tier fallback (Gemini keys -> OpenAI -> Ollama)
+ * and Zod schema validation.
  */
 export async function executeStructuredLlm<T>(options: {
   systemPrompt: string;
@@ -137,20 +87,18 @@ export async function executeStructuredLlm<T>(options: {
     { role: "user", content: options.userPrompt },
   ];
 
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  const runners: Array<() => Promise<string>> = [
+    () => geminiChat(messages, 15_000),
+    () => openaiChat(messages, 15_000),
+    () => callOllama(messages, 12_000),
+  ];
+
+  for (const run of runners) {
     let rawOutput = "";
     try {
-      if (GROQ_API_KEY) {
-        rawOutput = await callGroq(messages, 8000);
-      } else {
-        rawOutput = await callOllama(messages, 5000);
-      }
+      rawOutput = await run();
     } catch {
-      try {
-        rawOutput = GROQ_API_KEY ? await callOllama(messages, 5000) : await callGroq(messages, 8000);
-      } catch {
-        // Fall through to retry or fallback
-      }
+      continue;
     }
 
     if (rawOutput && rawOutput.trim().length > 0) {
@@ -166,7 +114,7 @@ export async function executeStructuredLlm<T>(options: {
           return validated.data;
         }
       } catch {
-        // Retry on parse error if attempt == 1
+        // Try next provider on invalid JSON
       }
     }
   }

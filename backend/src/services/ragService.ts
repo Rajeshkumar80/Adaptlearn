@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import { hybridVectorSearch } from "./vectorRagService";
 
 const DATA_ROOT = path.resolve(__dirname, "../../../DATA");
 const KNOWLEDGE_ROOT = path.resolve(__dirname, "../../../knowledge");
@@ -36,6 +37,24 @@ export interface RetrievedChunk {
   content: string;
   isQBank?: boolean;
   rawScore?: number;
+  subjectCode?: string;
+  pageNumber?: number | null;
+  fileUrl?: string;
+  docType?: string;
+  isTeacherNote?: boolean;
+  vectorSimilarity?: number;
+}
+
+export interface RetrievedChunkSummary {
+  id: string;
+  title: string;
+  similarity: number;
+  moduleNumber: number | null;
+  pageNumber?: number | null;
+  fileUrl?: string;
+  docType?: string;
+  subjectCode?: string;
+  source?: string;
 }
 
 export interface RagResult {
@@ -46,7 +65,7 @@ export interface RagResult {
   detectedTopic: string;
   textbookExcerpt: string;
   structuredContext: string;
-  retrievedChunks: { id: string; title: string; similarity: number; moduleNumber: number | null }[];
+  retrievedChunks: RetrievedChunkSummary[];
   detailedChunks: RetrievedChunk[];
   pyqList: PYQItem[];
   previousYearQuestions: PYQItem[];
@@ -843,5 +862,157 @@ export function executeRAG(
     importanceSummary: summary,
     diagrams,
     hasContext: candidates.length > 0 && excerpt.length > 100,
+  };
+}
+
+// ── Hybrid Semantic (pgvector) + Lexical (knowledge/) RAG Orchestrator ───────
+export async function executeHybridRAG(
+  subjectCode: string,
+  query: string,
+  moduleNumber?: number
+): Promise<RagResult> {
+  const base = executeRAG(subjectCode, query, moduleNumber);
+  const canonicalSubs = getCanonicalSubjects();
+
+  let vectorHits: Awaited<ReturnType<typeof hybridVectorSearch>> = [];
+  try {
+    vectorHits = await hybridVectorSearch({
+      question: query,
+      subjectCode: base.subjectCode,
+      moduleNumber: moduleNumber ?? (base.subjectCode !== "GENERAL" ? base.moduleNumber : undefined),
+      limit: 10,
+      allowCrossSubjectFallback: true,
+    });
+  } catch (err: any) {
+    console.warn("[RAG] pgvector search unavailable, falling back to knowledge/ lexical:", err?.message || err);
+    return base;
+  }
+
+  if (vectorHits.length === 0) {
+    return base;
+  }
+
+  // If query resolved to GENERAL (or had zero lexical hits) and pgvector found a
+  // strong subject match, adopt the top hit's subject for accurate metadata & PYQs.
+  let effectiveSubject = base.subjectCode;
+  if (
+    (effectiveSubject === "GENERAL" || base.detailedChunks.length === 0) &&
+    vectorHits[0].subjectCode &&
+    vectorHits[0].vectorSimilarity >= 0.66
+  ) {
+    effectiveSubject = vectorHits[0].subjectCode;
+  }
+
+  const subjMeta = canonicalSubs[effectiveSubject] || {
+    name: effectiveSubject,
+    semester: 3,
+    semester_label: "3RD SEM",
+    modules: {},
+  };
+  const effectiveModule =
+    moduleNumber ??
+    (vectorHits[0].moduleNumber && vectorHits[0].moduleNumber >= 1 && vectorHits[0].moduleNumber <= 5
+      ? vectorHits[0].moduleNumber
+      : base.moduleNumber);
+  const moduleTitle = subjMeta.modules[String(effectiveModule)] || base.moduleTitle;
+
+  const convertedVectorChunks: RetrievedChunk[] = vectorHits.map((h) => {
+    const simBoost = h.vectorSimilarity > 0 ? h.vectorSimilarity * 45 : 14;
+    const lexBoost = Math.min(20, h.lexicalRank * 18);
+    const modBoost = effectiveModule && h.moduleNumber === effectiveModule ? 6 : 0;
+    const typeBoost = h.docType === "qbank" ? 8 : h.isTeacherNote ? 6 : h.docType === "pyq" ? 4 : 0;
+    const computedScore = simBoost + lexBoost + modBoost + typeBoost;
+
+    return {
+      id: h.id,
+      title: h.pageNumber ? `${h.title} (p.${h.pageNumber})` : h.title,
+      similarity: Number(Math.min(0.99, Math.max(h.vectorSimilarity, h.rrfScore * 24)).toFixed(3)),
+      moduleNumber: h.moduleNumber ?? effectiveModule,
+      sourceFile: h.fileUrl,
+      content: h.content,
+      isQBank: h.docType === "qbank",
+      rawScore: computedScore,
+      subjectCode: h.subjectCode,
+      pageNumber: h.pageNumber,
+      fileUrl: h.fileUrl,
+      docType: h.docType,
+      isTeacherNote: h.isTeacherNote,
+      vectorSimilarity: h.vectorSimilarity,
+    };
+  });
+
+  // Merge vector hits + lexical hits, deduplicating on normalized content prefix
+  const merged: RetrievedChunk[] = [];
+  const seen = new Set<string>();
+  const addUnique = (c: RetrievedChunk) => {
+    const sig = c.content.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 140);
+    if (seen.has(sig)) return;
+    seen.add(sig);
+    merged.push(c);
+  };
+
+  for (const vc of convertedVectorChunks) addUnique(vc);
+  for (const lc of base.detailedChunks) {
+    addUnique({
+      ...lc,
+      subjectCode: lc.subjectCode || base.subjectCode,
+    });
+  }
+
+  merged.sort((a, b) => (b.rawScore ?? 0) - (a.rawScore ?? 0));
+  const topCandidates = merged.slice(0, 8);
+
+  const { structuredContext, excerpt } = buildStructuredContext(
+    effectiveSubject,
+    subjMeta.name,
+    effectiveModule,
+    moduleTitle,
+    query,
+    topCandidates
+  );
+
+  // If cross-subject fallback resolved a real subject, also pull its PYQs & diagrams
+  const pyqData =
+    effectiveSubject !== base.subjectCode
+      ? retrievePYQs(effectiveSubject, query)
+      : {
+          pyqList: base.pyqList,
+          previousYearQuestions: base.previousYearQuestions,
+          modelPaperQuestions: base.modelPaperQuestions,
+          isImportant: base.isImportantTopic,
+          summary: base.importanceSummary,
+        };
+  const diagrams =
+    effectiveSubject !== base.subjectCode
+      ? retrieveAccurateDiagrams(effectiveSubject, query, effectiveModule)
+      : base.diagrams;
+
+  return {
+    subjectCode: effectiveSubject,
+    subjectName: subjMeta.name,
+    moduleNumber: effectiveModule,
+    moduleTitle,
+    detectedTopic: moduleTitle,
+    textbookExcerpt: excerpt,
+    structuredContext,
+    retrievedChunks: topCandidates.slice(0, 6).map((c) => ({
+      id: c.id,
+      title: c.title,
+      similarity: c.similarity,
+      moduleNumber: c.moduleNumber,
+      pageNumber: c.pageNumber ?? null,
+      fileUrl: c.fileUrl,
+      docType: c.docType,
+      subjectCode: c.subjectCode,
+      source: c.sourceFile,
+    })),
+    detailedChunks: topCandidates.slice(0, 8),
+    pyqList: pyqData.pyqList,
+    previousYearQuestions: pyqData.previousYearQuestions,
+    modelPaperQuestions: pyqData.modelPaperQuestions,
+    isImportantTopic: pyqData.isImportant,
+    importanceSummary: pyqData.summary,
+    diagrams,
+    hasContext: topCandidates.length > 0 && excerpt.length > 80,
   };
 }

@@ -113,10 +113,19 @@ export function validateSourceChunk(
   const content = chunk.content;
   const contentLower = content.toLowerCase();
 
-  // 1. Subject Path Match
-  // Chunks must come from the knowledge/<expectedSubject>/ folder
+  // 1. Subject Match (supports both knowledge/<subject>/ paths and pgvector DB chunks)
   const subjectPathSegment = `knowledge/${subjectExpected}/`;
-  const subjectMatch = chunkSource.includes(subjectPathSegment);
+  const isDbVectorChunk = Boolean(
+    chunk.fileUrl ||
+      chunkSource.startsWith("/api/notes/stream/") ||
+      chunkSource.startsWith("knowledge://") ||
+      chunkSource.startsWith("qpaper://") ||
+      chunkSource.startsWith("db://")
+  );
+  const subjectMatch =
+    subjectExpected === "GENERAL" ||
+    chunkSource.includes(subjectPathSegment) ||
+    (isDbVectorChunk && (!chunk.subjectCode || chunk.subjectCode === subjectExpected));
   if (!subjectMatch) {
     return {
       isValid: false,
@@ -190,8 +199,10 @@ export function validateSourceChunk(
     };
   }
 
-  // Reject completely unrelated chunks with zero keyword overlap and zero keypoint matches
-  if (!topicOverlap && queryTokens.size >= 2) {
+  // Reject completely unrelated chunks with zero keyword overlap and zero keypoint matches,
+  // unless strong dense semantic similarity was verified by pgvector.
+  const hasStrongSemanticMatch = (chunk.vectorSimilarity ?? 0) >= 0.58;
+  if (!topicOverlap && !hasStrongSemanticMatch && queryTokens.size >= 2) {
     return {
       isValid: false,
       score: 0,
